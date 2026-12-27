@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Both</title>
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#E8EFED" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#10211F" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-title" content="Both">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/180.png">
+<link rel="icon" href="icons/192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="view" aria-live="off"></main>
+<div id="toast" role="status"></div>
+<footer id="bar" hidden>
+  <div id="hint"></div>
+  <form id="quick" autocomplete="off">
+    <input id="q" enterkeyhint="done" aria-label="Add a task" maxlength="300">
+    <button id="add">Add</button>
+  </form>
+  <nav>
+    <button data-tab="list">List</button>
+    <button data-tab="cal">Calendar</button>
+    <button data-tab="set">Settings</button>
+  </nav>
+</footer>
+<dialog id="sheet"></dialog>
+<script src="vendor/supabase.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
