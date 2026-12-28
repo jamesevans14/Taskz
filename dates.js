@@ -46,7 +46,7 @@ const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', '
 const FULL = DAYS.join('|'), ABBR = 'sun|mon|tues?|wed|thu(?:rs?)?|fri|sat';
 const MON = '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
 
-export function parseQuick(text, people = [], base = today(), now = new Date()) {
+export function parseQuick(text, people = [], base = null, now = new Date()) {
   const td = iso(now);
   const out = { title: '', due_date: undefined, due_time: null, repeat: 'none', nag_minutes: null, assigned_to: null };
   let s = ` ${text} `;
@@ -103,6 +103,8 @@ export function parseQuick(text, people = [], base = today(), now = new Date()) 
     take(new RegExp(`\\s(${ABBR})${end}`, 'i'), m => { out.due_date = weekday(m[1]); }) ||
     take(/\s(anytime|someday|whenever)(?=\s)/i, () => { out.due_date = null; });
   }
+  if (out.due_date === undefined && !base && !out.due_time && out.repeat === 'none') out.due_date = null; // plain to-do
+  base = base || td;
   if (out.due_date === undefined) {
     out.due_date = base;
     const hm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;

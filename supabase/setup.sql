@@ -88,6 +88,19 @@ create table if not exists private.settings (
 );
 insert into private.settings (id) values (true) on conflict do nothing;
 
+-- ---------- Added in version 2: manual nudges and stats ----------
+alter table public.tasks add column if not exists nudged_by uuid references public.members(user_id) on delete set null;
+alter table public.tasks add column if not exists nudged_at timestamptz;
+alter table public.tasks add column if not exists auto boolean not null default false;  -- made by a repeat, not typed in
+update public.tasks set auto = true where not auto and id in (select next_id from public.tasks where next_id is not null);
+alter table private.outbox add column if not exists tag text;
+create table if not exists private.nudges (
+  id bigint generated always as identity primary key,
+  user_id uuid not null references public.members(user_id) on delete cascade,
+  task_id uuid not null,
+  created_at timestamptz not null default now()
+);
+
 -- ---------- Helpers ----------
 create or replace function private.is_member() returns boolean
 language sql stable security definer set search_path = '' as
@@ -172,8 +185,8 @@ begin
     if t.repeat <> 'none' then
       select (now() at time zone tz)::date into today from private.settings;
       nd := private.next_date(coalesce(t.repeat_anchor, t.due_date), t.repeat, greatest(t.due_date, today));
-      insert into public.tasks (title, notes, due_date, due_time, assigned_to, repeat, repeat_anchor, remind_before, nag_minutes, created_by)
-      values (t.title, t.notes, nd, t.due_time, t.assigned_to, t.repeat, t.repeat_anchor, t.remind_before, t.nag_minutes, t.created_by)
+      insert into public.tasks (title, notes, due_date, due_time, assigned_to, repeat, repeat_anchor, remind_before, nag_minutes, created_by, auto)
+      values (t.title, t.notes, nd, t.due_time, t.assigned_to, t.repeat, t.repeat_anchor, t.remind_before, t.nag_minutes, t.created_by, true)
       returning id into new_id;
     end if;
     update public.tasks set done_at = now(), done_by = auth.uid(), next_id = new_id where id = p_id;
@@ -222,6 +235,44 @@ language plpgsql security definer set search_path = '' as $$
 begin
   if not private.is_member() then raise exception 'not allowed'; end if;
   insert into private.outbox (user_id, title, body) values (auth.uid(), 'Reminders are working', 'This is your test from Both.');
+  perform private.call_sender();
+end $$;
+
+-- Sends one nudge now: to the assigned person, or to the other person if nobody is assigned.
+create or replace function public.nudge_task(p_id uuid) returns text
+language plpgsql security definer set search_path = '' as $$
+declare t public.tasks; target uuid; me text;
+begin
+  select name into me from public.members where user_id = auth.uid();
+  if me is null then raise exception 'not allowed'; end if;
+  select * into t from public.tasks where id = p_id and done_at is null for update;
+  if not found then raise exception 'that task is already done or deleted'; end if;
+  target := coalesce(t.assigned_to, (select user_id from public.members where user_id <> auth.uid() order by slot limit 1));
+  if target is null or target = auth.uid() then raise exception 'that task is assigned to you'; end if;
+  if t.nudged_by = auth.uid() and t.nudged_at > now() - interval '1 minute' then return 'recent'; end if;
+  update public.tasks set nudged_by = auth.uid(), nudged_at = now() where id = p_id;
+  insert into private.nudges (user_id, task_id) values (auth.uid(), p_id);
+  if not exists (select 1 from private.push_subscriptions where user_id = target) then return 'no_phone'; end if;
+  insert into private.outbox (user_id, title, body, tag) values (target, t.title, me || ' has nudged this task', p_id::text);
+  perform private.call_sender();
+  return 'sent';
+end $$;
+
+create or replace function public.stats() returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare zone text; lt timestamp;
+begin
+  if not private.is_member() then raise exception 'not allowed'; end if;
+  select tz into zone from private.settings;
+  lt := now() at time zone zone;
+  return (select json_agg(json_build_object('user_id', m.user_id, 'period', p.k,
+    'added', (select count(*) from public.tasks where created_by = m.user_id and not auto and created_at >= p.since),
+    'done', (select count(*) from public.tasks where done_by = m.user_id and done_at >= p.since),
+    'nudges', (select count(*) from private.nudges where user_id = m.user_id and created_at >= p.since)))
+  from public.members m cross join (values
+    ('week', date_trunc('week', lt) at time zone zone),
+    ('month', date_trunc('month', lt) at time zone zone),
+    ('all', '-infinity'::timestamptz)) p(k, since));
 end $$;
 
 -- ---------- Functions only the reminder sender calls ----------
@@ -260,8 +311,8 @@ begin
     then lt::time >= s.quiet_start and lt::time < s.quiet_end
     else lt::time >= s.quiet_start or lt::time < s.quiet_end end;
 
-  for o in delete from private.outbox returning * loop
-    out := out || jsonb_build_object('title', o.title, 'body', o.body, 'tag', 'test', 'subs', private.subs(o.user_id));
+  for o in delete from private.outbox where id is not null returning * loop
+    out := out || jsonb_build_object('title', o.title, 'body', o.body, 'tag', coalesce(o.tag, 'test'), 'subs', private.subs(o.user_id));
   end loop;
 
   for t in select * from public.tasks where done_at is null and (remind_at <= now() or next_nag_at <= now())
@@ -270,9 +321,9 @@ begin
     if t.next_nag_at <= now() then
       if quiet then       -- hold "not done" reminders until quiet hours end
         nxt := (lt::date + s.quiet_end + case when lt::time >= s.quiet_end then interval '1 day' else interval '0' end) at time zone s.tz;
-      else                -- always goes to both phones
+      else                -- assigned: that person's phone. unassigned: both.
         out := out || jsonb_build_object('title', 'Not done yet: ' || t.title, 'body', private.due_text(t, s.tz),
-          'tag', t.id, 'subs', private.subs(null));
+          'tag', t.id, 'subs', private.subs(t.assigned_to));
         step := case when t.nag_minutes % 1440 = 0 then make_interval(days => t.nag_minutes / 1440)
                      else make_interval(mins => t.nag_minutes) end;
         while nxt <= now() loop nxt := ((nxt at time zone s.tz) + step) at time zone s.tz; end loop;
@@ -341,11 +392,11 @@ grant usage on schema private to authenticated;
 grant execute on function private.is_member() to authenticated;
 
 revoke all on function public.set_done(uuid, boolean), public.app_status(text), public.set_quiet(time, time),
-  public.save_push(text, text, text), public.remove_push(text), public.send_test(),
+  public.save_push(text, text, text), public.remove_push(text), public.send_test(), public.nudge_task(uuid), public.stats(),
   public.push_tick(text), public.push_keys(text, text, text), public.push_gone(text, text[])
   from public, anon, authenticated;
 grant execute on function public.set_done(uuid, boolean), public.app_status(text), public.set_quiet(time, time),
-  public.save_push(text, text, text), public.remove_push(text), public.send_test() to authenticated;
+  public.save_push(text, text, text), public.remove_push(text), public.send_test(), public.nudge_task(uuid), public.stats() to authenticated;
 grant execute on function public.push_tick(text), public.push_keys(text, text, text), public.push_gone(text, text[]) to service_role;
 
 -- ---------- Live sync + the every-minute timer ----------

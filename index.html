@@ -5,27 +5,34 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Both</title>
 <meta name="robots" content="noindex">
-<meta name="theme-color" content="#E8EFED" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#10211F" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#E8EFED">
 <meta name="apple-mobile-web-app-title" content="Both">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icons/180.png">
 <link rel="icon" href="icons/192.png">
 <link rel="stylesheet" href="style.css">
+<script src="theme.js"></script>
 </head>
 <body>
+<div id="menu" hidden>
+  <button id="menubtn" aria-label="Menu" aria-expanded="false" aria-controls="menulist"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg></button>
+  <div id="menulist" hidden><button data-tab="stats">Stats</button><button data-tab="set">Settings</button></div>
+</div>
 <main id="view" aria-live="off"></main>
 <div id="toast" role="status"></div>
 <footer id="bar" hidden>
   <div id="hint"></div>
   <form id="quick" autocomplete="off">
-    <input id="q" enterkeyhint="done" aria-label="Add a task" maxlength="300">
+    <button type="button" id="who"></button>
+    <div id="qwrap">
+      <input id="q" enterkeyhint="done" aria-label="Add a task" maxlength="300">
+      <button type="button" id="more" aria-label="More options"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h9M19 8h1M4 16h1M11 16h9"/><circle cx="16" cy="8" r="2.6"/><circle cx="8" cy="16" r="2.6"/></svg></button>
+    </div>
     <button id="add">Add</button>
   </form>
   <nav>
     <button data-tab="list">List</button>
     <button data-tab="cal">Calendar</button>
-    <button data-tab="set">Settings</button>
   </nav>
 </footer>
 <dialog id="sheet"></dialog>

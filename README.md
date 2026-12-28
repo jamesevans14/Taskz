@@ -41,23 +41,25 @@ Both values are safe to be public. **Never** put a key that says "secret" or "se
 Then, on each phone, sign in, go to **Settings > Turn on reminders**, and tap **Send a test**. If it says the sender hasn't started yet, wait two minutes and try again.
 
 ## Using it
-Type a task the way you'd say it. The line above the box shows how it was understood before you add it.
+Type a task and press Add. With no day, it goes on the to-do list. The line above the box shows how it was understood.
 
 | Type | What you get |
 | --- | --- |
-| `milk` | Today, for either of you |
-| `bins Tuesday 7pm every week` | Repeats weekly |
+| `clean up office desk` | On the to-do list, for either of you |
+| `bins Tuesday 7pm every week` | On the calendar, repeating weekly |
 | `dentist 14 Jan 9:30am @sam` | Assigned to Sam |
-| `feed cat 6pm every day nag 1h` | Nudges both phones hourly until done |
-| `renew passports anytime nag 3 days` | No date, nudges every 3 days |
+| `feed cat 6pm every day nag 1h` | Nudges hourly until done |
 
-- **Reminders:** an unassigned task reminds both phones. An assigned one reminds that person. Tasks with a day but no time remind at 9am.
-- **"Not done yet" nudges:** always go to both phones. The first comes one interval after the task is due, then they repeat until someone ticks it. They pause overnight (10pm to 7am, which you can change in Settings).
-- **Repeating tasks:** ticking one creates the next.
+- **Who:** tap the circle beside the box to go round: either of you, person 1, person 2.
+- **Everything else:** the sliders symbol in the box opens day, time, repeat, reminder, nudges and notes. They're also under Edit once a task exists.
+- **Calendar:** tap a day first to add to that day.
+- **Nudge:** tap a task, then Nudge. It goes to the assigned person, or to the other person if nobody is assigned.
+- **Automatic nudges and reminders:** go to the assigned person, or both phones if nobody is assigned. Automatic nudges pause during quiet hours.
+- **Menu (top right):** Stats, and Settings for colours, quiet hours and notifications.
 
 ## If something's wrong
 - **No reminders:** look at **Settings** in the app, which says when the sender last ran. If it has never run, check the function's name and that "Verify JWT" is off (step 4). Errors appear under **Edge Functions > send-reminders > Logs**.
-- **Nothing loads after a quiet spell:** Supabase pauses free projects with little activity over a week, after emailing a warning. Open the project in the Supabase dashboard and press **Resume project** within 90 days.
+- **Nothing loads after a quiet spell:** Supabase pauses free projects with little activity over a week, after emailing a warning. In the Supabase dashboard, press **Resume project** within 90 days.
 - **"This account isn't one of the two on the list":** the emails in the SQL don't match the logins. Correct them and run it again.
 - **Forgotten password:** the app has no reset link. In the Supabase SQL Editor, run this with your own email and new password:
   `update auth.users set encrypted_password = extensions.crypt('new-password', extensions.gen_salt('bf')) where email = 'you@example.com';`

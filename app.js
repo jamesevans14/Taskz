@@ -3,7 +3,7 @@ import { iso, day, addDays, today, nextDate, fmtTime, fmtDay, fmtNag, REPEATS, p
 
 const $ = s => document.querySelector(s);
 const view = $('#view'), sheet = $('#sheet'), q = $('#q');
-let me = null, people = [], tasks = [], tab = 'list', sel = today(), month = today().slice(0, 8) + '01', offline = false, seenDay = today();
+let me = null, people = [], tasks = [], tab = 'list', sel = today(), month = today().slice(0, 8) + '01', picked = false, quickWho = null, stats = null, period = 'week', offline = false, seenDay = today();
 
 // Tiny element builder. Text is always set as text, never as HTML.
 function h(tag, props = {}, ...kids) {
@@ -16,7 +16,7 @@ function h(tag, props = {}, ...kids) {
     else if (k in e && !k.includes('-') && k !== 'list') e[k] = v;
     else e.setAttribute(k, v);
   }
-  e.append(...kids.flat().filter(x => x != null && x !== false));
+  e.append(...kids.flat(Infinity).filter(x => x != null && x !== false));
   return e;
 }
 const slot = id => people.find(p => p.user_id === id)?.slot;
@@ -28,7 +28,7 @@ function toast(msg, action, fn) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => $('#toast').replaceChildren(), action ? 6000 : 3500);
 }
-const explain = e => !navigator.onLine || /fetch|network|load failed/i.test(e?.message || '') ? 'No connection, so that wasn’t saved. Try again when you’re online.' : `That wasn’t saved: ${e?.message || 'unknown problem'}`;
+const explain = e => /PGRST202|schema cache|could not find the function/i.test(`${e?.code} ${e?.message}`) ? 'Supabase needs the latest update first. Run update-2.sql in its SQL Editor.' : !navigator.onLine || /fetch|network|load failed/i.test(e?.message || '') ? 'No connection, so that wasn’t saved. Try again when you’re online.' : `That wasn’t saved: ${e?.message || 'unknown problem'}`;
 async function act(fn, msg) {
   try { await fn(); await refresh(); if (msg) toast(msg); return true; }
   catch (e) { console.error(e); await refresh(); toast(explain(e)); return false; }
@@ -72,13 +72,14 @@ function row(t, showDate) {
   return h(`div.task${t.done_at ? '.done' : ''}`, {},
     h('button.tick', { role: 'checkbox', 'aria-checked': String(!!t.done_at), 'aria-label': `${t.title}, done`, disabled: ghost, style: ghost ? 'opacity:.35' : '', onclick: () => toggle(t) },
       h(`span.ring${own ? '.own' + own : ''}`, {}, tickSvg())),
-    h('button.body', { onclick: () => edit(ghost ? tasks.find(x => x.id === t.id) : t) },
+    h('button.body', { onclick: () => show(t.id) },
       h('b', {}, t.title),
       h('span.meta', {},
         when && h(`span${late(t) && !ghost ? '.late' : ''}`, {}, when),
         t.done_at ? h(`span.who${own}`, {}, `Done by ${nameOf(t.done_by) || 'someone'}`) : own && h(`span.who${own}`, {}, nameOf(t.assigned_to)),
         !t.done_at && t.repeat !== 'none' && h('span', {}, ghost ? 'Upcoming repeat' : REPEATS[t.repeat]),
         !t.done_at && !ghost && t.nag_minutes && h('span', {}, `Nudges ${fmtNag(t.nag_minutes)}`),
+        !t.done_at && !ghost && t.nudged_by && h(`span.who${slot(t.nudged_by)}`, {}, `${nameOf(t.nudged_by)} nudged this`),
         t.notes && h('span', {}, 'Has notes'))));
 }
 const group = (title, list, showDate, cls) => list.length ? [h(`h2${cls || ''}`, {}, title), ...list.map(t => row(t, showDate))] : [];
@@ -89,14 +90,14 @@ function listView() {
   const td = open.filter(t => t.due_date === T), over = open.filter(t => t.due_date && t.due_date < T), wk = addDays(T, 7);
   const d = new Date(), left = td.length + over.length;
   return [
-    h('h1', {}, d.toLocaleDateString('en-GB', { weekday: 'long' }), h('span', {}, `${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long' })}, ${left ? `${left} to do` : 'nothing left to do'}`)),
+    h('h1', {}, d.toLocaleDateString('en-GB', { weekday: 'long' }), h('span', {}, `${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long' })}, ${left ? `${left} due` : 'nothing due'}`)),
     ...group('Overdue', over, true, '.late'),
     ...group('Today', td),
+    ...group('To do', open.filter(t => !t.due_date)),
     ...group('Next 7 days', open.filter(t => t.due_date > T && t.due_date <= wk), true),
-    ...group('Any time', open.filter(t => !t.due_date)),
     ...group('Later', open.filter(t => t.due_date > wk), true),
     ...group('Done today', doneToday),
-    !tasks.length && h('p.note', {}, 'Add your first task below. Try “bins Tuesday 7pm”.'),
+    !tasks.length && h('p.note', {}, 'Add your first task below. It goes on your to-do list, or add a day like “bins Tuesday 7pm”.'),
   ];
 }
 
@@ -118,20 +119,22 @@ function calView() {
   const last = iso(new Date(first.getFullYear(), first.getMonth() + 1, 0));
   const weeks = Math.ceil((day(last) - day(start)) / 864e5 / 7 + .01);
   const map = occurrences(start < sel ? start : sel, addDays(start, weeks * 7) > sel ? addDays(start, weeks * 7) : sel);
-  const go = n => { month = iso(new Date(first.getFullYear(), first.getMonth() + n, 1)); sel = month === today().slice(0, 8) + '01' ? today() : month; render(); };
+  const go = n => { month = iso(new Date(first.getFullYear(), first.getMonth() + n, 1)); sel = month === today().slice(0, 8) + '01' ? today() : month; picked = false; render(); };
   const cells = Array.from({ length: weeks * 7 }, (_, i) => {
     const d = addDays(start, i), ts = (map[d] || []).filter(t => !t.done_at);
     return h(`button.cell${d.slice(0, 7) !== month.slice(0, 7) ? '.out' : ''}${d === today() ? '.now' : ''}${d === sel ? '.sel' : ''}`,
-      { 'aria-label': `${day(d).toLocaleDateString('en-GB', { day: 'numeric', month: 'long' })}, ${ts.length} to do`, 'aria-pressed': String(d === sel), onclick: () => { sel = d; render(); } },
+      { 'aria-label': `${day(d).toLocaleDateString('en-GB', { day: 'numeric', month: 'long' })}, ${ts.length} to do`, 'aria-pressed': String(d === sel), onclick: () => { picked = !(picked && sel === d); sel = d; render(); hint(); } },
       h('span', {}, String(day(d).getDate())), h('div.pips', {}, ts.slice(0, 4).map(t => h(`u${slot(t.assigned_to) ? '.own' + slot(t.assigned_to) : ''}`))));
   });
   const list = (map[sel] || []).sort((a, b) => !!a.done_at - !!b.done_at || byDue(a, b));
+  const yr = first.getFullYear();
   return [
-    h('div.month', {}, h('h1', {}, first.toLocaleDateString('en-GB', { month: 'long', year: first.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' })),
-      h('div', {}, h('button', { 'aria-label': 'Previous month', onclick: () => go(-1) }, '‹'), h('button', { onclick: () => { sel = today(); month = sel.slice(0, 8) + '01'; render(); } }, 'Today'), h('button', { 'aria-label': 'Next month', onclick: () => go(1) }, '›'))),
+    h('div.month', {}, h('h1', {}, first.toLocaleDateString('en-GB', { month: 'long' }), yr !== new Date().getFullYear() && h('small', {}, String(yr))),
+      h('button', { 'aria-label': 'Previous month', onclick: () => go(-1) }, '‹'), h('button', { 'aria-label': 'Next month', onclick: () => go(1) }, '›')),
     h('div.grid', {}, ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(d => h('i', {}, d)), cells),
-    h('h2', {}, fmtDay(sel)),
-    ...(list.length ? list.map(t => row(t)) : [h('p.note', {}, 'Nothing on this day. Add something below.')]),
+    h('div.dayhead', {}, h('h2', {}, fmtDay(sel)), sel !== today() && h('button.link', { onclick: () => { sel = today(); picked = false; month = sel.slice(0, 8) + '01'; render(); hint(); } }, 'Back to today')),
+    ...(list.length ? list.map(t => row(t)) : [h('p.note', {}, 'Nothing on this day.')]),
+    ...group('To do', tasks.filter(t => !t.done_at && !t.due_date).sort(byDue)),
   ];
 }
 
@@ -140,16 +143,30 @@ const canPush = 'serviceWorker' in navigator && 'PushManager' in window && 'Noti
 const isIOS = /iPhone|iPad/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const keyBytes = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
 const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-let status = null, sub = null;
+let status = null, sub = null, pushProblem = '';
+// Remembers that this phone has reminders on, so Settings never falls back to the first-time button.
+const pushOn = () => { try { return localStorage.getItem('both.push') === '1'; } catch { return !!sub; } };
+const setPushOn = v => { try { v ? localStorage.setItem('both.push', '1') : localStorage.removeItem('both.push'); } catch { /* storage blocked */ } };
+const subscribe = reg => reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(status.vapid_public) });
 
 async function syncPush() { // keep this phone's registration fresh each time the app opens
   if (demo) return;
   status = await store.status();
   if (!canPush) return;
   const reg = await navigator.serviceWorker.ready;
-  sub = await reg.pushManager.getSubscription();
-  if (sub && status.vapid_public && b64(sub.options.applicationServerKey) !== status.vapid_public) { await sub.unsubscribe(); sub = null; }
-  if (sub) await store.savePush(sub);
+  let cur = await reg.pushManager.getSubscription();
+  const key = cur?.options?.applicationServerKey;
+  if (key && status.vapid_public && b64(key) !== status.vapid_public) { await cur.unsubscribe(); cur = null; }
+  if (cur) setPushOn(true);
+  pushProblem = '';
+  if (!cur && pushOn()) { // the browser dropped it: quietly turn it back on
+    if (Notification.permission !== 'granted') pushProblem = 'Reminders are blocked on this phone. Allow notifications for Both in your phone or browser settings, then turn them on again.';
+    else if (status.vapid_public) {
+      try { cur = await subscribe(reg); } catch (e) { console.error(e); pushProblem = `This phone lost its reminders and couldn’t reconnect: ${e.message}`; }
+    }
+  }
+  if (cur) await store.savePush(cur);
+  sub = cur;
 }
 async function turnOn() {
   try {
@@ -157,40 +174,105 @@ async function turnOn() {
     status = await store.status();
     if (!status.vapid_public) return toast('The reminder sender hasn’t started yet. Wait two minutes, or check step 4 of the setup guide.');
     const reg = await navigator.serviceWorker.ready;
-    sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(status.vapid_public) });
-    await store.savePush(sub); render(); toast('Reminders are on for this phone');
+    sub = await reg.pushManager.getSubscription() || await subscribe(reg);
+    await store.savePush(sub); setPushOn(true); pushProblem = ''; render(); toast('Reminders are on for this phone');
   } catch (e) { console.error(e); toast(`Couldn’t turn on reminders: ${e.message}`); }
 }
 async function turnOff() {
+  setPushOn(false); pushProblem = '';
   if (sub) { try { await store.removePush(sub.endpoint); } catch (e) { console.error(e); } await sub.unsubscribe(); sub = null; }
 }
+let phoneOpen = false;
 function setView() {
+  const pickTheme = (t, m) => { themes.set(t, m); render(); };
+  const look = h('section.set', {}, h('h2', {}, 'Colours'), h('p.note', {}, 'Just for this phone.'),
+    h('div.themes', {}, themes.names.map(n => { const [bg, , ink, , , a, b] = themes.preview(n);
+      return h('button', { 'aria-pressed': String(n === themes.theme), style: `background:${bg};color:${ink}`, onclick: () => pickTheme(n, themes.mode) }, h('i', { style: `background:linear-gradient(90deg,${a} 50%,${b} 50%)` }), n); })),
+    h('div.seg', { role: 'group', 'aria-label': 'Light or dark' }, [['auto', 'Match phone'], ['light', 'Light'], ['dark', 'Dark']].map(([v, l]) => h('button', { 'aria-pressed': String(themes.mode === v), onclick: () => pickTheme(themes.theme, v) }, l))));
   const out = [h('h1', {}, 'Settings')];
-  if (demo) return [...out, h('p.note', {}, 'This is the demo. Tasks stay on this device, and there are no reminders or sharing until Supabase is connected. The setup guide shows you how.')];
+  if (demo) return [...out, look, h('p.note', {}, 'This is the demo. Tasks stay on this device, and there are no reminders or sharing until Supabase is connected. The setup guide shows you how.')];
   const ago = status?.last_tick ? Math.round((Date.now() - new Date(status.last_tick)) / 6e4) : null;
   const healthy = ago != null && ago <= 15;
-  let push;
-  if (sub) push = [h('p.note', {}, 'Reminders are on for this phone.'),
-    h('div.acts', {}, h('button.main', { onclick: async () => { try { await store.sendTest(); toast('Test sent. It arrives within about a minute.'); } catch (e) { toast(explain(e)); } } }, 'Send a test'),
-      h('button.plain', { onclick: async () => { await turnOff(); render(); toast('Reminders are off for this phone'); } }, 'Turn off'))];
-  else if (!canPush) push = [h('p.note', {}, isIOS ? 'On iPhone, add Both to your Home Screen first: tap Share, then Add to Home Screen. Open it from that icon and come back here.' : 'This browser can’t show reminders. Open Both in Chrome.')];
-  else push = [h('p.note', {}, 'Each phone turns these on once.'), h('button.main', { onclick: turnOn }, 'Turn on reminders')];
+  const senderNote = status && h(`p.${healthy ? 'note' : 'err'}`, {}, healthy ? 'The reminder sender is running.' : ago == null ? 'The reminder sender hasn’t run yet. See step 4 of the setup guide.' : `The reminder sender last ran ${fmtDay(iso(new Date(status.last_tick))).toLowerCase()} at ${new Date(status.last_tick).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}. Check its logs in Supabase, and that the project isn’t paused.`);
+  const on = pushOn() && !pushProblem;
+  let push = null;
+  if (!on) {
+    push = !canPush ? [h('p.note', {}, isIOS ? 'On iPhone, add Both to your Home Screen first: tap Share, then Add to Home Screen. Open it from that icon and come back here.' : 'This browser can’t show reminders. Open Both in Chrome or Firefox.')]
+      : [h(pushProblem ? 'p.err' : 'p.note', {}, pushProblem || 'Each phone turns these on once.'), h('button.main', { onclick: turnOn }, 'Turn on reminders')];
+  }
+  const sendTest = async () => { try { await store.sendTest(); toast(healthy ? 'Test sent. It should arrive in a few seconds.' : 'Test queued, but the reminder sender isn’t running, so it may not arrive.'); } catch (e) { toast(explain(e)); } };
+  const phone = on && h('section.set', {}, h('details', { open: phoneOpen, ontoggle: e => { phoneOpen = e.target.open; } },
+    h('summary', { style: 'min-height:44px;line-height:44px;font-weight:650;cursor:pointer' }, 'Reminders are on for this phone'), senderNote,
+    h('div.acts', { style: 'margin-top:8px' }, h('button.main', { onclick: sendTest }, 'Send a test'),
+      h('button.plain', { onclick: async () => { await turnOff(); render(); toast('Reminders are off for this phone'); } }, 'Turn off'))));
   const qs = h('input', { type: 'time', value: status?.quiet_start || '22:00' }), qe = h('input', { type: 'time', value: status?.quiet_end || '07:00' });
   const saveQ = async () => { if (!qs.value || !qe.value) return; try { await store.setQuiet(qs.value, qe.value); status.quiet_start = qs.value; status.quiet_end = qe.value; toast('Quiet hours saved'); } catch (e) { toast(explain(e)); } };
   qs.onchange = qe.onchange = saveQ;
   return [...out,
-    h('section.set', {}, h('h2', {}, 'Reminders'), ...push,
-      status && h(`p.${healthy ? 'note' : 'err'}`, {}, healthy ? 'The reminder sender is running.' : ago == null ? 'The reminder sender hasn’t run yet. See step 4 of the setup guide.' : `The reminder sender last ran ${fmtDay(iso(new Date(status.last_tick))).toLowerCase()}. Check that your Supabase project isn’t paused.`)),
-    h('section.set', {}, h('h2', {}, 'Quiet hours'), h('p.note', {}, '“Not done yet” nudges wait until these end. Reminders you set for an exact time still come through.'),
+    push ? h('section.set', {}, h('h2', {}, 'Reminders'), ...push, senderNote) : !healthy && senderNote,
+    look,
+    h('section.set', {}, h('h2', {}, 'Quiet hours'), h('p.note', {}, 'Automatic nudges wait until these end. Set reminders, and nudges you send each other, still come through.'),
       h('div.two', {}, h('label', {}, 'From', qs), h('label', {}, 'Until', qe))),
     h('section.set', {}, h('h2', {}, 'Account'), h('p.note', {}, `Signed in as ${nameOf(me.id) || me.email}.`),
-      h('button.plain', { onclick: async () => { await turnOff(); store.forget(); await store.signOut(); } }, 'Sign out'))];
+      h('button.plain', { onclick: async () => { await turnOff(); store.forget(); await store.signOut(); } }, 'Sign out')),
+    phone].filter(Boolean);
+}
+
+/* ---------- Stats ---------- */
+async function loadStats() {
+  try { stats = await store.stats(); } catch (e) { console.error(e); stats = explain(e).replace('so that wasn’t saved. Try again', 'so stats can’t load. Try again').replace('That wasn’t saved', 'Couldn’t load stats'); }
+  if (tab === 'stats') render();
+}
+function statsView() {
+  const seg = h('div.seg', { role: 'group', 'aria-label': 'Period' }, [['week', 'This week'], ['month', 'This month'], ['all', 'All time']].map(([v, l]) => h('button', { 'aria-pressed': String(period === v), onclick: () => { period = v; render(); } }, l)));
+  if (!Array.isArray(stats)) return [h('h1', {}, 'Stats'), h('p.note', { role: 'status' }, stats || 'Loading…')];
+  const get = (p, k) => stats.find(x => x.user_id === p.user_id && x.period === period)?.[k] ?? 0;
+  return [h('h1', {}, 'Stats'), seg, ...[['done', 'Tasks done'], ['added', 'Tasks added'], ['nudges', 'Nudges sent']].map(([k, label]) => {
+    const max = Math.max(1, ...people.map(p => get(p, k)));
+    return h('section.stat', {}, h('h2', {}, label), people.map(p => h('div.bar', {}, h('span', {}, p.name),
+      h('div.track', {}, h(`div.fill.own${p.slot}`, { style: `width:${get(p, k) / max * 85}%` }), h('b', {}, String(get(p, k)))))));
+  }), h('p.note', { style: 'margin-top:28px' }, 'Repeats count as added once, but as done every time. Deleted tasks don’t count.')];
+}
+
+/* ---------- Looking at a task ---------- */
+const lowDay = d => fmtDay(d).replace(/^(Today|Tomorrow|Yesterday)$/, x => x.toLowerCase());
+const ago = ts => { const m = Math.max(0, Math.round((Date.now() - new Date(ts)) / 6e4)); return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} hr ago` : lowDay(iso(new Date(ts))); };
+function show(id) {
+  const t = tasks.find(x => x.id === id);
+  if (!t) return;
+  const other = people.find(p => p.user_id !== me.id), target = t.assigned_to ? people.find(p => p.user_id === t.assigned_to) : other;
+  const remind = REMIND.find(([v]) => v === t.remind_before)?.[1];
+  const facts = [
+    ['Who', nameOf(t.assigned_to) || 'Either of you'],
+    t.due_date && ['When', [fmtDay(t.due_date), t.due_time && fmtTime(t.due_time)].filter(Boolean).join(', ')],
+    t.repeat !== 'none' && ['Repeats', REPEATS[t.repeat]],
+    t.due_date && remind && !t.done_at && ['Reminder', remind],
+    t.nag_minutes && !t.done_at && ['Auto nudge', `${fmtNag(t.nag_minutes)} until done`.replace(/^e/, 'E')],
+    t.notes && ['Notes', t.notes],
+    ['Added', `${nameOf(t.created_by) ? `By ${nameOf(t.created_by)}, ` : ''}${lowDay(iso(new Date(t.created_at)))}`],
+    t.done_at && ['Done', `By ${nameOf(t.done_by) || 'someone'}, ${ago(t.done_at)}`],
+  ].filter(Boolean);
+  const canNudge = !t.done_at && target && target.user_id !== me.id;
+  const nudge = canNudge && h('button.plain', { onclick: async e => {
+    e.target.disabled = true;
+    try {
+      const r = await store.nudge(t.id);
+      toast(r === 'recent' ? 'You nudged this less than a minute ago' : r === 'no_phone' ? `Marked as nudged, but ${target.name} hasn’t turned on reminders yet` : `${target.name} has been nudged`);
+      sheet.close(); await refresh();
+    } catch (x) { console.error(x); sheet.close(); toast(explain(x).replace('that wasn’t saved', 'the nudge wasn’t sent').replace('That wasn’t saved', 'Nudge not sent')); }
+  } }, `Nudge ${target.name}`);
+  sheet.replaceChildren(
+    h('div.sheethead', {}, h('h3', {}, t.title), h('button.link', { onclick: () => edit(t) }, 'Edit')),
+    ...(!t.done_at && t.nudged_by ? [h('p.nudged', {}, h(`span.ring.own${slot(t.nudged_by)}`), `${nameOf(t.nudged_by)} has nudged this task, ${ago(t.nudged_at)}`)] : []),
+    h('dl', {}, facts.map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])),
+    h('div.acts', {}, h('button.plain', { onclick: () => sheet.close() }, 'Close'), nudge, h('button.main', { onclick: () => { sheet.close(); toggle(t); } }, t.done_at ? 'Not done' : 'Done')));
+  if (!sheet.open) sheet.showModal();
 }
 
 /* ---------- Add / edit sheet ---------- */
 const REMIND = [['', 'No reminder'], [0, 'When it’s due'], [10, '10 minutes before'], [30, '30 minutes before'], [60, '1 hour before'], [1440, '1 day before']];
 const options = (list, val) => list.map(([v, l]) => h('option', { value: v, selected: String(v) === String(val ?? '') }, l));
-function edit(t) {
+function edit(t, openMore = !!(t.due_date || t.nag_minutes || t.notes || t.repeat !== 'none')) {
   const isNew = !t.id;
   let who = t.assigned_to ?? null;
   const f = {
@@ -222,56 +304,75 @@ function edit(t) {
     if (nag !== null && !(nag >= 5 && nag <= 43200)) return err.textContent = 'Nudges can be anywhere from every 5 minutes to every 30 days.';
     const date = f.date.value || (f.time.value || f.repeat.value !== 'none' ? today() : null);
     sheet.close();
-    if (isNew) { q.value = ''; hint(); }
+    if (isNew) { q.value = ''; quickWho = null; drawWho(); hint(); }
     act(() => store.save({ id: t.id, title: f.title.value.trim(), notes: f.notes.value.trim(), due_date: date, due_time: f.time.value || null, assigned_to: who, repeat: f.repeat.value, remind_before: f.remind.value === '' ? null : +f.remind.value, nag_minutes: nag }), isNew ? 'Added' : 'Saved');
   } },
     h('label', {}, 'Task', f.title),
     h('div.field', {}, 'Who', seg),
-    h('div.two', {}, h('label', {}, 'Day', f.date), h('label', {}, 'Time', f.time)),
-    h('div.two', {}, h('label', {}, 'Repeat', f.repeat), h('label', {}, 'Remind', f.remind)),
-    h('label', {}, 'Nudge both phones until it’s done', mode), custom,
-    h('label', {}, 'Notes', f.notes), err,
+    h('details', { open: openMore }, h('summary', {}, 'More options'),
+      h('div.two', {}, h('label', {}, 'Day', f.date), h('label', {}, 'Time', f.time)),
+      h('div.two', {}, h('label', {}, 'Repeat', f.repeat), h('label', {}, 'Remind', f.remind)),
+      h('label', {}, 'Nudge automatically until it’s done', mode), custom,
+      h('label', {}, 'Notes', f.notes)), err,
     h('div.acts', {}, del, h('button.plain', { type: 'button', onclick: () => sheet.close() }, 'Cancel'), h('button.main', {}, isNew ? 'Add' : 'Save')));
-  sheet.replaceChildren(form); sheet.showModal();
-  if (!isNew) document.activeElement?.blur();
+  sheet.replaceChildren(form); if (!sheet.open) sheet.showModal(); sheet.scrollTop = 0;
+  isNew && !t.title ? f.title.focus() : document.activeElement?.blur();
 }
 sheet.addEventListener('click', e => { if (e.target === sheet) sheet.close(); });
 
 /* ---------- Quick add ---------- */
-const parsed = () => ({ ...parseQuick(q.value, people, tab === 'cal' ? sel : today()), remind_before: 0, notes: '' });
+const parsed = () => { const p = parseQuick(q.value, people, tab === 'cal' && picked ? sel : null); return { ...p, assigned_to: p.assigned_to || quickWho, remind_before: 0, notes: '' }; };
 function hint() {
   if (!q.value.trim()) return $('#hint').replaceChildren();
   const p = parsed();
-  const bits = [p.due_date ? fmtDay(p.due_date) : 'Any time', p.due_time && fmtTime(p.due_time), p.repeat !== 'none' && REPEATS[p.repeat].toLowerCase(), p.assigned_to && nameOf(p.assigned_to), p.nag_minutes && `nudge ${fmtNag(p.nag_minutes)}`].filter(Boolean);
-  $('#hint').replaceChildren(h('span', {}, bits.join(', ')), h('button', { type: 'button', onclick: () => edit(parsed()) }, 'More options'));
+  $('#hint').replaceChildren([p.due_date ? fmtDay(p.due_date) : 'To-do list', p.due_time && fmtTime(p.due_time), p.repeat !== 'none' && REPEATS[p.repeat].toLowerCase(), p.assigned_to && `for ${nameOf(p.assigned_to)}`, p.nag_minutes && `auto nudge ${fmtNag(p.nag_minutes)}`].filter(Boolean).join(', '));
 }
+function drawWho() { // tap to go round: either, person 1, person 2
+  const p = people.find(x => x.user_id === quickWho);
+  $('#who').setAttribute('aria-label', `For ${p ? p.name : 'either of you'}. Tap to change.`);
+  $('#who').replaceChildren(h(`span.ring${p ? '.own' + p.slot : ''}`, {}, h('b', {}, p ? p.name[0].toUpperCase() : people.map(x => x.name[0].toUpperCase()).join(''))));
+}
+$('#who').onclick = () => {
+  const ids = [null, ...people.map(p => p.user_id)];
+  quickWho = ids[(ids.indexOf(quickWho) + 1) % ids.length]; drawWho(); hint();
+  toast(quickWho ? `For ${nameOf(quickWho)}` : 'For either of you');
+};
+$('#more').onclick = () => edit(parsed(), true);
 q.addEventListener('input', hint);
 $('#quick').addEventListener('submit', async e => {
   e.preventDefault();
   if (!q.value.trim()) return q.focus();
   const text = q.value, p = parsed();
-  q.value = ''; hint();
-  if (!await act(() => store.save(p), `Added for ${p.due_date ? fmtDay(p.due_date).replace(/^(Today|Tomorrow|Yesterday)$/, s => s.toLowerCase()) : 'any time'}`) && !q.value) { q.value = text; hint(); }
+  const who = quickWho;
+  q.value = ''; quickWho = null; drawWho(); hint();
+  if (!await act(() => store.save(p), p.due_date ? `Added for ${lowDay(p.due_date)}` : 'Added to your to-do list') && !q.value) { q.value = text; quickWho = who; drawWho(); hint(); }
 });
 
 /* ---------- Shell ---------- */
 function render() {
   if (!me) return;
-  $('#bar').hidden = false; $('#quick').hidden = tab === 'set'; $('#hint').hidden = tab === 'set';
-  q.placeholder = tab === 'cal' ? `Add to ${fmtDay(sel)}` : 'Bins Tuesday 7pm';
+  const adding = tab === 'list' || tab === 'cal';
+  $('#bar').hidden = false; $('#menu').hidden = false; $('#quick').hidden = !adding; $('#hint').hidden = !adding;
+  q.placeholder = tab === 'cal' && picked ? `Add to ${fmtDay(sel)}` : 'Add a to-do';
+  drawWho();
   document.querySelectorAll('nav button').forEach(b => b.dataset.tab === tab ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'));
   const y = scrollY;
   view.replaceChildren(...[offline && h('p.banner', {}, 'You’re offline. This is the last saved list, and changes won’t save yet.'),
     demo && tab === 'list' && h('p.banner', {}, 'Demo with made-up tasks. Try adding or ticking one.'),
-    ...{ list: listView, cal: calView, set: setView }[tab]()].filter(Boolean));
+    ...{ list: listView, cal: calView, stats: statsView, set: setView }[tab]()].filter(Boolean));
   scrollTo(0, y);
 }
-document.querySelectorAll('nav button').forEach(b => b.onclick = async () => {
-  tab = b.dataset.tab; render(); scrollTo(0, 0); hint();
+const closeMenu = () => { $('#menulist').hidden = true; $('#menubtn').setAttribute('aria-expanded', 'false'); };
+$('#menubtn').onclick = e => { e.stopPropagation(); const open = $('#menulist').hidden; $('#menulist').hidden = !open; $('#menubtn').setAttribute('aria-expanded', String(open)); };
+document.addEventListener('click', closeMenu);
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeMenu(); });
+document.querySelectorAll('[data-tab]').forEach(b => b.onclick = async () => {
+  tab = b.dataset.tab; picked = false; closeMenu(); render(); scrollTo(0, 0); hint();
+  if (tab === 'stats') loadStats();
   if (tab === 'set' && !demo) { try { await syncPush(); } catch (e) { console.error(e); } if (tab === 'set') render(); }
 });
 function loginView() {
-  $('#bar').hidden = true; sheet.open && sheet.close();
+  $('#bar').hidden = true; $('#menu').hidden = true; sheet.open && sheet.close();
   const email = h('input', { type: 'email', autocomplete: 'username', required: true }), pw = h('input', { type: 'password', autocomplete: 'current-password', required: true });
   const err = h('p.err', { role: 'alert' }), btn = h('button.main', {}, 'Sign in');
   view.replaceChildren(h('form.login', { onsubmit: async e => {
@@ -285,7 +386,7 @@ async function enter(user) {
   if (user && me?.id === user.id) return;
   store.unwatch?.();
   me = user;
-  if (!me) { people = []; tasks = []; return loginView(); }
+  if (!me) { people = []; tasks = []; stats = null; quickWho = null; tab = 'list'; return loginView(); }
   const c = store.cached?.(); if (c) { ({ people, tasks } = c); render(); }
   await refresh();
   if (!offline && !people.length) return view.replaceChildren(h('p.banner', {}, 'You’re signed in, but this account isn’t one of the two on the list. Check the emails at the top of setup.sql and run it again.'), h('button.plain', { onclick: () => store.signOut() }, 'Sign out'));
