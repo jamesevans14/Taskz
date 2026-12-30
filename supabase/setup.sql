@@ -101,6 +101,45 @@ create table if not exists private.nudges (
   created_at timestamptz not null default now()
 );
 
+-- ---------- Added in version 4: notification wording that escalates ----------
+alter table public.tasks add column if not exists nudge_count int not null default 0;  -- nudges ignored so far
+
+-- Change any line here, or in Table Editor > private > messages. Blanks you can use:
+-- {task} {due} {name} = who it's for, {from} = who sent it, {n} = nudge number.
+-- level 1 to 4 = that nudge, 5 = fifth onwards. Several variants at one level take turns.
+create table if not exists private.messages (
+  kind text not null check (kind in ('reminder', 'auto', 'person')),
+  level int not null check (level between 1 and 5),
+  variant int not null,
+  title text not null,
+  body text not null,
+  primary key (kind, level, variant)
+);
+insert into private.messages (kind, level, variant, title, body) values
+  ('reminder', 1, 1, '{task}', 'As promised, here''s your reminder. {due}.'),
+  ('reminder', 1, 2, '{task}', '{due}. You''ve got this.'),
+  ('reminder', 1, 3, '{task}', 'Past you wanted present you to know about this. {due}.'),
+  ('auto', 1, 1, 'Little nudge: {task}', 'No drama, just checking in. {due}.'),
+  ('auto', 1, 2, 'Still to do: {task}', 'This one''s waiting for you. {due}.'),
+  ('auto', 2, 1, 'Me again: {task}', 'Still not ticked off. {due}.'),
+  ('auto', 2, 2, 'Psst: {task}', 'It hasn''t done itself. I checked. {due}.'),
+  ('auto', 3, 1, 'Ahem: {task}', 'Third time asking. Not angry, just counting. {due}.'),
+  ('auto', 3, 2, 'Feeling ignored: {task}', 'Three nudges now. It''s starting to take it personally. {due}.'),
+  ('auto', 4, 1, 'Seriously, {name}: {task}', 'Four nudges. It''s not going anywhere and neither am I. {due}.'),
+  ('auto', 4, 2, 'Still?! {task}', 'Four nudges. The other tasks are starting to talk. {due}.'),
+  ('auto', 5, 1, 'Now this is embarrassing: {task}', '{n} nudges, {name}. {n}. {due}.'),
+  ('auto', 5, 2, 'A saga: {task}', 'Nudge {n}. Historians will write about this one. {due}.'),
+  ('auto', 5, 3, 'I''m begging you: {task}', 'Nudge {n}. Please. I have other notifications to send. {due}.'),
+  ('auto', 5, 4, 'Lost all hope: {task}', 'Nudge {n}. Go on, prove it wrong. {due}.'),
+  ('person', 1, 1, '{from} nudged you: {task}', 'A friendly one, for now. {due}.'),
+  ('person', 2, 1, '{from} is asking: {task}', 'That''s nudge number two. Just saying. {due}.'),
+  ('person', 3, 1, '{from} has noticed: {task}', 'Nudge three. Eyebrows are being raised. {due}.'),
+  ('person', 4, 1, '{from} is tapping a foot: {task}', 'Nudge four. You can hear it from here. {due}.'),
+  ('person', 5, 1, 'Now this is embarrassing: {task}', '{from} has had to step in. Nudge {n}. {due}.'),
+  ('person', 5, 2, '{from} isn''t angry, just disappointed: {task}', 'Nudge {n}. We both know that''s worse. {due}.'),
+  ('person', 5, 3, '{from} is telling everyone: {task}', 'Nudge {n}. Tick it off and we''ll never speak of it. {due}.')
+on conflict do nothing;
+
 -- ---------- Helpers ----------
 create or replace function private.is_member() returns boolean
 language sql stable security definer set search_path = '' as
@@ -151,6 +190,7 @@ begin
 
   new.remind_at := null;
   new.next_nag_at := null;
+  new.nudge_count := 0;   -- done or rescheduled: all is forgiven
   if new.done_at is not null then return new; end if;
 
   -- Tasks with a day but no time count as due at 9am.
@@ -241,7 +281,7 @@ end $$;
 -- Sends one nudge now: to the assigned person, or to the other person if nobody is assigned.
 create or replace function public.nudge_task(p_id uuid) returns text
 language plpgsql security definer set search_path = '' as $$
-declare t public.tasks; target uuid; me text;
+declare t public.tasks; target uuid; me text; msg jsonb;
 begin
   select name into me from public.members where user_id = auth.uid();
   if me is null then raise exception 'not allowed'; end if;
@@ -253,7 +293,9 @@ begin
   update public.tasks set nudged_by = auth.uid(), nudged_at = now() where id = p_id;
   insert into private.nudges (user_id, task_id) values (auth.uid(), p_id);
   if not exists (select 1 from private.push_subscriptions where user_id = target) then return 'no_phone'; end if;
-  insert into private.outbox (user_id, title, body, tag) values (target, t.title, me || ' has nudged this task', p_id::text);
+  update public.tasks set nudge_count = nudge_count + 1 where id = p_id;
+  select private.message('person', t.nudge_count + 1, t, me, tz) into msg from private.settings;
+  insert into private.outbox (user_id, title, body, tag) values (target, msg->>'title', msg->>'body', p_id::text);
   perform private.call_sender();
   return 'sent';
 end $$;
@@ -285,21 +327,38 @@ $$;
 create or replace function private.due_text(t public.tasks, zone text) returns text
 language sql stable set search_path = '' as $$
   select case
-    when t.due_date is null then ''
+    when t.due_date is null then case when made = d then 'Added today' else 'On the list since ' || to_char(made, 'FMDD Mon') end
     when t.due_date = d then 'Due today'
     when t.due_date = d + 1 then 'Due tomorrow'
     when t.due_date = d - 1 then 'Was due yesterday'
     when t.due_date < d then 'Was due ' || to_char(t.due_date, 'FMDD Mon')
     else 'Due ' || to_char(t.due_date, 'FMDy FMDD Mon') end
-    || case when t.due_date is not null and t.due_time is not null then ' at ' || to_char(t.due_time, 'HH24:MI') else '' end
-  from (select (now() at time zone zone)::date as d) x
+    || case when t.due_date is not null and t.due_time is not null
+         then ' at ' || replace(to_char(t.due_time, 'FMHH12:MIam'), ':00', '') else '' end
+  from (select (now() at time zone zone)::date as d, (t.created_at at time zone zone)::date as made) x
 $$;
+
+-- Picks the wording for a notification and fills in the blanks.
+create or replace function private.message(p_kind text, p_n int, t public.tasks, p_from text, zone text) returns jsonb
+language plpgsql stable set search_path = '' as $$
+declare lvl int; c int; pick int; m private.messages; who text;
+begin
+  select max(level) into lvl from private.messages where kind = p_kind and level <= least(p_n, 5);
+  select count(*) into c from private.messages where kind = p_kind and level = lvl;
+  if c = 0 then return jsonb_build_object('title', t.title, 'body', private.due_text(t, zone)); end if;
+  pick := case when p_n >= 5 then (p_n - 5) % c else (hashtext(t.id::text || lvl) & 2147483647) % c end;
+  select * into m from private.messages where kind = p_kind and level = lvl order by variant limit 1 offset pick;
+  select name into who from public.members where user_id = t.assigned_to;
+  m.title := replace(replace(replace(replace(m.title, '{n}', p_n::text), '{name}', coalesce(who, 'you two')), '{from}', coalesce(p_from, 'Someone')), '{due}', private.due_text(t, zone));
+  m.body := replace(replace(replace(replace(m.body, '{n}', p_n::text), '{name}', coalesce(who, 'you two')), '{from}', coalesce(p_from, 'Someone')), '{due}', private.due_text(t, zone));
+  return jsonb_build_object('title', replace(m.title, '{task}', t.title), 'body', replace(m.body, '{task}', t.title));
+end $$;
 
 create or replace function public.push_tick(p_secret text) returns json
 language plpgsql security definer set search_path = '' as $$
 declare
   s private.settings; t public.tasks; o private.outbox; out jsonb := '[]';
-  lt timestamp; quiet boolean; nxt timestamptz; step interval;
+  lt timestamp; quiet boolean; nxt timestamptz; step interval; n int; phones json;
 begin
   select * into s from private.settings;
   if p_secret is distinct from s.cron_secret then raise exception 'bad secret'; end if;
@@ -318,12 +377,14 @@ begin
   for t in select * from public.tasks where done_at is null and (remind_at <= now() or next_nag_at <= now())
            for update skip locked loop
     nxt := t.next_nag_at;
+    n := t.nudge_count;
+    phones := private.subs(t.assigned_to);
     if t.next_nag_at <= now() then
       if quiet then       -- hold "not done" reminders until quiet hours end
         nxt := (lt::date + s.quiet_end + case when lt::time >= s.quiet_end then interval '1 day' else interval '0' end) at time zone s.tz;
       else                -- assigned: that person's phone. unassigned: both.
-        out := out || jsonb_build_object('title', 'Not done yet: ' || t.title, 'body', private.due_text(t, s.tz),
-          'tag', t.id, 'subs', private.subs(t.assigned_to));
+        if json_array_length(phones) > 0 then n := n + 1; end if;  -- can't ignore what never arrived
+        out := out || (private.message('auto', greatest(n, 1), t, null, s.tz) || jsonb_build_object('tag', t.id, 'subs', phones));
         step := case when t.nag_minutes % 1440 = 0 then make_interval(days => t.nag_minutes / 1440)
                      else make_interval(mins => t.nag_minutes) end;
         while nxt <= now() loop nxt := ((nxt at time zone s.tz) + step) at time zone s.tz; end loop;
@@ -331,10 +392,9 @@ begin
     end if;
     if t.remind_at <= now() and (t.next_nag_at is null or t.next_nag_at > now() or quiet) then
       -- assigned: that person's phone. unassigned: both phones.
-      out := out || jsonb_build_object('title', t.title, 'body', private.due_text(t, s.tz),
-        'tag', t.id, 'subs', private.subs(t.assigned_to));
+      out := out || (private.message('reminder', 1, t, null, s.tz) || jsonb_build_object('tag', t.id, 'subs', phones));
     end if;
-    update public.tasks set next_nag_at = nxt,
+    update public.tasks set next_nag_at = nxt, nudge_count = n,
       remind_at = case when remind_at <= now() then null else remind_at end where id = t.id;
   end loop;
 
@@ -405,6 +465,27 @@ do $$ begin
     alter publication supabase_realtime add table public.tasks;
   end if;
 end $$;
+-- ---------- Added in version 3: shopping list ----------
+create table if not exists public.shopping (
+  id uuid primary key default gen_random_uuid(),
+  name text not null check (length(trim(name)) between 1 and 200),
+  added_by uuid default auth.uid() references public.members(user_id) on delete set null,
+  created_at timestamptz not null default now(),
+  got_at timestamptz,
+  got_by uuid references public.members(user_id) on delete set null
+);
+alter table public.shopping enable row level security;
+drop policy if exists "members all" on public.shopping;
+create policy "members all" on public.shopping for all to authenticated
+  using ((select private.is_member())) with check ((select private.is_member()));
+revoke all on public.shopping from anon, authenticated;
+grant select, insert, update, delete on public.shopping to authenticated;
+do $$ begin
+  if not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'shopping') then
+    alter publication supabase_realtime add table public.shopping;
+  end if;
+end $$;
+
 select cron.schedule('both-reminders', '* * * * *', 'select private.call_sender()');
 select cron.schedule('both-cleanup', '15 3 * * *', $$delete from cron.job_run_details where end_time < now() - interval '3 days'$$);
 

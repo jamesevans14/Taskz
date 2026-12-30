@@ -1,5 +1,5 @@
 // Keeps the app opening offline, and shows reminders when they arrive.
-const CACHE = 'both-v2';
+const CACHE = 'both-v3';
 const FILES = ['./', 'index.html', 'style.css', 'theme.js', 'app.js', 'store.js', 'dates.js', 'config.js', 'manifest.webmanifest',
   'vendor/supabase.js', 'vendor/bricolage.woff2', 'icons/192.png', 'icons/180.png', 'icons/badge.png'];
 self.addEventListener('install', e => { self.skipWaiting(); e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES))); });

@@ -1,9 +1,9 @@
-import { store, demo } from './store.js';
+import { store, demo, applyShop } from './store.js';
 import { iso, day, addDays, today, nextDate, fmtTime, fmtDay, fmtNag, REPEATS, parseQuick } from './dates.js';
 
 const $ = s => document.querySelector(s);
 const view = $('#view'), sheet = $('#sheet'), q = $('#q');
-let me = null, people = [], tasks = [], tab = 'list', sel = today(), month = today().slice(0, 8) + '01', picked = false, quickWho = null, stats = null, period = 'week', offline = false, seenDay = today();
+let me = null, people = [], tasks = [], tab = 'list', sel = today(), month = today().slice(0, 8) + '01', picked = false, quickWho = null, stats = null, shopping = null, period = 'week', offline = false, seenDay = today();
 
 // Tiny element builder. Text is always set as text, never as HTML.
 function h(tag, props = {}, ...kids) {
@@ -28,7 +28,7 @@ function toast(msg, action, fn) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => $('#toast').replaceChildren(), action ? 6000 : 3500);
 }
-const explain = e => /PGRST202|schema cache|could not find the function/i.test(`${e?.code} ${e?.message}`) ? 'Supabase needs the latest update first. Run update-2.sql in its SQL Editor.' : !navigator.onLine || /fetch|network|load failed/i.test(e?.message || '') ? 'No connection, so that wasn’t saved. Try again when you’re online.' : `That wasn’t saved: ${e?.message || 'unknown problem'}`;
+const explain = e => /PGRST202|schema cache|could not find the function/i.test(`${e?.code} ${e?.message}`) ? 'Supabase needs the latest update first. Run the newest update file in its SQL Editor.' : !navigator.onLine || /fetch|network|load failed/i.test(e?.message || '') ? 'No connection, so that wasn’t saved. Try again when you’re online.' : `That wasn’t saved: ${e?.message || 'unknown problem'}`;
 async function act(fn, msg) {
   try { await fn(); await refresh(); if (msg) toast(msg); return true; }
   catch (e) { console.error(e); await refresh(); toast(explain(e)); return false; }
@@ -40,11 +40,12 @@ async function refresh() {
   try {
     const r = await store.load();
     if (n !== loadNo) return;
-    ({ people, tasks } = r); offline = false;
+    ({ people, tasks, shopping } = r); offline = false;
   } catch (e) {
     if (n !== loadNo) return;
     console.error(e); offline = true;
-    const c = store.cached?.(); if (c && !tasks.length) ({ people, tasks } = c);
+    const c = store.cached?.();
+    if (c) { shopping = c.shopping ?? shopping; if (!tasks.length) ({ people, tasks } = c); }
   }
   render();
 }
@@ -218,6 +219,46 @@ function setView() {
     phone].filter(Boolean);
 }
 
+/* ---------- Shopping ---------- */
+async function shop(op) { // shows at once; the store sends it now, or later if there's no signal
+  shopping = applyShop(shopping, op); render();
+  try { await store.shop(op); } catch (e) { console.error(e); toast(`Saved on this phone, but not shared yet: ${e.message}`); }
+  await refresh();
+}
+function addItems(text) {
+  const names = text.split(/[,\n]/).map(x => x.trim().slice(0, 200)).filter(Boolean);
+  const same = n => shopping.find(x => x.name.toLowerCase() === n.toLowerCase());
+  const fresh = [], back = [], dup = [];
+  for (const n of names) {
+    const x = same(n);
+    if (x) (x.got_at ? back : dup).push(x);
+    else if (!fresh.some(f => f.name.toLowerCase() === n.toLowerCase())) fresh.push({ id: crypto.randomUUID(), name: n, added_by: me.id, created_at: new Date(Date.now() + fresh.length).toISOString(), got_at: null, got_by: null });
+  }
+  if (back.length) shop({ op: 'got', ids: back.map(x => x.id), at: null, by: null });
+  if (fresh.length) shop({ op: 'add', rows: fresh });
+  if (dup.length) toast(`${dup.map(x => x.name).join(', ')} ${dup.length > 1 ? 'are' : 'is'} already on the list`);
+}
+function removeItems(items, msg) {
+  shop({ op: 'del', ids: items.map(x => x.id) });
+  toast(msg, 'Undo', () => shop({ op: 'add', rows: items }));
+}
+function itemRow(x) {
+  const own = x.got_at ? slot(x.got_by) : null;
+  return h(`div.task.item${x.got_at ? '.done' : ''}`, {},
+    h('button.pick', { role: 'checkbox', 'aria-checked': String(!!x.got_at), onclick: () => shop({ op: 'got', ids: [x.id], at: x.got_at ? null : new Date().toISOString(), by: x.got_at ? null : me.id }) },
+      h('span.tick', {}, h(`span.ring${own ? '.own' + own : ''}`, {}, tickSvg())), h('span.body', {}, h('b', {}, x.name))),
+    h('button.del', { 'aria-label': `Remove ${x.name}`, onclick: () => removeItems([x], `${x.name} removed`) }, '×'));
+}
+function shopView() {
+  if (!shopping) return [h('h1', {}, 'Shopping'), h('p.note', {}, offline ? 'Connect once to load the shopping list.' : 'Nearly there: run update-3.sql in the Supabase SQL Editor, then reopen the app.')];
+  const need = shopping.filter(x => !x.got_at).sort((a, b) => a.created_at.localeCompare(b.created_at));
+  const got = shopping.filter(x => x.got_at).sort((a, b) => b.got_at.localeCompare(a.got_at));
+  return [h('h1', {}, 'Shopping', h('span', {}, need.length ? `${need.length} to get` : got.length ? 'Got everything' : 'Nothing on the list')),
+    ...need.map(itemRow),
+    ...(got.length ? [h('div.dayhead', {}, h('h2', {}, 'Got'), h('button.link', { onclick: () => removeItems(got, got.length > 1 ? `${got.length} items cleared` : '1 item cleared') }, 'Clear')), ...got.map(itemRow)] : []),
+    !shopping.length && h('p.note', {}, 'Add items below. Use commas to add several at once.')];
+}
+
 /* ---------- Stats ---------- */
 async function loadStats() {
   try { stats = await store.stats(); } catch (e) { console.error(e); stats = explain(e).replace('so that wasn’t saved. Try again', 'so stats can’t load. Try again').replace('That wasn’t saved', 'Couldn’t load stats'); }
@@ -323,7 +364,7 @@ sheet.addEventListener('click', e => { if (e.target === sheet) sheet.close(); })
 /* ---------- Quick add ---------- */
 const parsed = () => { const p = parseQuick(q.value, people, tab === 'cal' && picked ? sel : null); return { ...p, assigned_to: p.assigned_to || quickWho, remind_before: 0, notes: '' }; };
 function hint() {
-  if (!q.value.trim()) return $('#hint').replaceChildren();
+  if (!q.value.trim() || tab === 'shop') return $('#hint').replaceChildren();
   const p = parsed();
   $('#hint').replaceChildren([p.due_date ? fmtDay(p.due_date) : 'To-do list', p.due_time && fmtTime(p.due_time), p.repeat !== 'none' && REPEATS[p.repeat].toLowerCase(), p.assigned_to && `for ${nameOf(p.assigned_to)}`, p.nag_minutes && `auto nudge ${fmtNag(p.nag_minutes)}`].filter(Boolean).join(', '));
 }
@@ -342,6 +383,7 @@ q.addEventListener('input', hint);
 $('#quick').addEventListener('submit', async e => {
   e.preventDefault();
   if (!q.value.trim()) return q.focus();
+  if (tab === 'shop') { if (!shopping) return; const v = q.value; q.value = ''; return addItems(v); }
   const text = q.value, p = parsed();
   const who = quickWho;
   q.value = ''; quickWho = null; drawWho(); hint();
@@ -351,15 +393,17 @@ $('#quick').addEventListener('submit', async e => {
 /* ---------- Shell ---------- */
 function render() {
   if (!me) return;
-  const adding = tab === 'list' || tab === 'cal';
+  const adding = tab === 'list' || tab === 'cal' || (tab === 'shop' && !!shopping);
+  $('#who').hidden = $('#more').hidden = tab === 'shop';
+  q.setAttribute('aria-label', tab === 'shop' ? 'Add to the shopping list' : 'Add a task');
   $('#bar').hidden = false; $('#menu').hidden = false; $('#quick').hidden = !adding; $('#hint').hidden = !adding;
-  q.placeholder = tab === 'cal' && picked ? `Add to ${fmtDay(sel)}` : 'Add a to-do';
+  q.placeholder = tab === 'shop' ? 'Milk, eggs, bread' : tab === 'cal' && picked ? `Add to ${fmtDay(sel)}` : 'Add a to-do';
   drawWho();
   document.querySelectorAll('nav button').forEach(b => b.dataset.tab === tab ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'));
   const y = scrollY;
-  view.replaceChildren(...[offline && h('p.banner', {}, 'You’re offline. This is the last saved list, and changes won’t save yet.'),
+  view.replaceChildren(...[offline && h('p.banner', {}, tab === 'shop' ? 'You’re offline. Keep going: shopping changes are saved on this phone and shared when you’re back online.' : 'You’re offline. This is the last saved list, and changes won’t save yet.'),
     demo && tab === 'list' && h('p.banner', {}, 'Demo with made-up tasks. Try adding or ticking one.'),
-    ...{ list: listView, cal: calView, stats: statsView, set: setView }[tab]()].filter(Boolean));
+    ...{ list: listView, cal: calView, shop: shopView, stats: statsView, set: setView }[tab]()].filter(Boolean));
   scrollTo(0, y);
 }
 const closeMenu = () => { $('#menulist').hidden = true; $('#menubtn').setAttribute('aria-expanded', 'false'); };
@@ -386,8 +430,8 @@ async function enter(user) {
   if (user && me?.id === user.id) return;
   store.unwatch?.();
   me = user;
-  if (!me) { people = []; tasks = []; stats = null; quickWho = null; tab = 'list'; return loginView(); }
-  const c = store.cached?.(); if (c) { ({ people, tasks } = c); render(); }
+  if (!me) { people = []; tasks = []; shopping = null; stats = null; quickWho = null; tab = 'list'; return loginView(); }
+  const c = store.cached?.(); if (c) { ({ people, tasks, shopping } = c); render(); }
   await refresh();
   if (!offline && !people.length) return view.replaceChildren(h('p.banner', {}, 'You’re signed in, but this account isn’t one of the two on the list. Check the emails at the top of setup.sql and run it again.'), h('button.plain', { onclick: () => store.signOut() }, 'Sign out'));
   let timer; store.watch(() => { clearTimeout(timer); timer = setTimeout(refresh, 150); });
@@ -396,6 +440,7 @@ async function enter(user) {
 document.addEventListener('visibilitychange', () => { if (!document.hidden && me) { if (seenDay !== today()) { if (sel === seenDay) { sel = today(); month = sel.slice(0, 8) + '01'; } seenDay = today(); } refresh(); } });
 addEventListener('online', () => me && refresh());
 setInterval(() => { if (me && !document.hidden && !sheet.open && tab !== 'set') render(); }, 60000);
+setInterval(() => { if (me && !document.hidden && !sheet.open && (offline || store.waiting?.())) refresh(); }, 15000); // keep trying until back online
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(e => console.error(e));
 store.onAuth(enter);
 enter(await store.session());

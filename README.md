@@ -55,6 +55,7 @@ Type a task and press Add. With no day, it goes on the to-do list. The line abov
 - **Calendar:** tap a day first to add to that day.
 - **Nudge:** tap a task, then Nudge. It goes to the assigned person, or to the other person if nobody is assigned.
 - **Automatic nudges and reminders:** go to the assigned person, or both phones if nobody is assigned. Automatic nudges pause during quiet hours.
+- **Shopping:** its own tab. Commas add several items at once. Tap an item when you've got it, then Clear when you're done. It works without signal and shares your changes once you're back online.
 - **Menu (top right):** Stats, and Settings for colours, quiet hours and notifications.
 
 ## If something's wrong
